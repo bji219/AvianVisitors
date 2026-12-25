@@ -2175,6 +2175,12 @@
   // on two lines. Returns the whole name first and the break second, so a caller
   // that wants one line takes the head of the list.
   function breakName(name) {
+    // A label with its own line breaks (the frame's "rare visitor" note) is
+    // set exactly as given.
+    if (name.indexOf('\n') >= 0) {
+      var given = name.split('\n');
+      return [{ rows: given, em: Math.max.apply(null, given.map(textEm)) }];
+    }
     var lays = [{ rows: [name], em: textEm(name) }];
     var best = null, i, a, b, ea, eb, even;
     for (i = 1; i < name.length - 1; i++) {
@@ -2457,10 +2463,13 @@
     // the longer side instead, a treecreeper drawn 110 across and 260 tall
     // takes type sized for the 260 and reserves ninety pixels of open paper
     // at each end of itself.
+    // One line only: a label with its own line breaks (the frame's "rare
+    // visitor" note) runs on as a single line here, measured as written.
+    var flat = name.replace(/\n/g, ' '), flatEm = flat === name ? nameEm : textEm(flat);
     var tanPx = Math.max(LABEL_MIN_PX,
-                         Math.min(maxPx, Math.floor(LABEL_REACH * W / nameEm)));
-    var tan = tangentSpan(out, W, H, tanPx, nameEm * tanPx + 4);
-    return tan ? { px: tanPx, rows: [{ pts: tan.pts, text: name }], q: 0, deg: tan.deg }
+                         Math.min(maxPx, Math.floor(LABEL_REACH * W / flatEm)));
+    var tan = tangentSpan(out, W, H, tanPx, flatEm * tanPx + 4);
+    return tan ? { px: tanPx, rows: [{ pts: tan.pts, text: flat }], q: 0, deg: tan.deg }
                : null;
   }
 
@@ -2543,7 +2552,9 @@
     tiles.forEach(function (t) {
       t.labelBox = null; t.labelRows = null; t.labelPx = 0; t.labelCells = null;
       if (!on) return;
-      var name = t.data.com || t.data.sci;
+      // `label`, when the data carries one, replaces the name on the collage
+      // only (the frame's shoot.py sets it); everything else keeps `com`.
+      var name = t.data.label || t.data.com || t.data.sci;
       if (!name) return;
       var out = outline(t.slug, t.mask);
       if (!out) return;

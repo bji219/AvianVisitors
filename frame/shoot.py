@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime as dt
 import http.server
 import json
 import os
@@ -33,6 +34,17 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from species_cap import cap_species  # noqa: E402  (beside this file, no deps)
+
+# The second line of a rare visitor's label on the collage.
+RARE_NOTE = "rare visitor"
+
+
+def rotation_turn(now: dt.datetime) -> int:
+    """Which turn of the collage's rotation a render at `now` (local) shows.
+    Each quarter of the day is its own turn, so the 06:00, 12:00 and 18:00
+    redraws (rendered at :45 the hour before) each show different birds, and
+    a "Refresh now" keeps the turn its quarter already had."""
+    return now.date().toordinal() * 4 + now.hour // 6
 
 # --bird-weather resolves cutouts from the local clone first, then falls back to
 # the repo's raw GitHub URLs: a fresh install needs no illustration redeploy,
@@ -98,13 +110,16 @@ def _wait_for_collage(page, species_count, timeout_ms):
 
 
 def _make_api_handler(floor_frac, window_hours, auth, species=None, max_species=0, rarity=None,
-                      seen=None):
+                      seen=None, keep_top=None, rare_max_days=None, turn=0):
     """Re-window action=recent (to preview busy days) and floor the rarest
     counts so the packer draws them a little larger. With `species` set
     (--bird-weather), serve that list for recent and an empty body for the
     other views, which have no backend in that mode. With max_species set,
-    keep only that many birds, one of them the rarest visitor (species_cap).
-    `seen`, if given, gets "species": how many birds the page was sent."""
+    keep only that many birds, one of them the rarest visitor (species_cap):
+    the `keep_top` most heard, and the rest of the window by `turn`. With
+    `rare_max_days` set the rare visitor really is rare for the yard, so its
+    label gets a second line saying so. `seen`, if given, gets "species": how
+    many birds the page was sent."""
     def handler(route):
         req = route.request
         if "action=recent" not in req.url:
@@ -121,12 +136,23 @@ def _make_api_handler(floor_frac, window_hours, auth, species=None, max_species=
                     kw["headers"] = {**req.headers, "authorization": auth}
                 data = route.fetch(**kw).json()
             sp = data.get("species", [])
-            sp, rare = cap_species(sp, max_species, rarity or {})
+            heard = len(sp)
+            sp, rare = cap_species(sp, max_species, rarity or {}, keep_top=keep_top,
+                                   turn=turn, rare_max_days=rare_max_days)
             data["species"] = sp
             if seen is not None:
                 seen["species"] = len(sp)
             if rare is not None:
-                print(f"rare slot: {rare.get('com') or rare.get('sci')}", file=sys.stderr)
+                name = rare.get("com") or rare.get("sci")
+                days = (rarity or {}).get(rare.get("sci"), 0)
+                print(f"rare slot: {name} (heard on {days} days)", file=sys.stderr)
+                if rare_max_days is not None:
+                    rare["label"] = f"{name}\n{RARE_NOTE}"
+            elif rare_max_days is not None and max_species:
+                print("rare slot: no rare visitor in the window", file=sys.stderr)
+            if max_species and heard > len(sp):
+                print(f"collage: {len(sp)} of {heard} birds, turn {turn}: "
+                      + ", ".join(s.get("com") or s.get("sci") or "?" for s in sp), file=sys.stderr)
             if sp and floor_frac > 0:
                 floor = max((s.get("n") or 1) for s in sp) * floor_frac
                 for s in sp:
@@ -203,7 +229,7 @@ def shoot(url, out, *, title=None, subtitle=None, vw=600, vh=800, dsf=2,
           count_exp=0.4, cluster_pad=1, label_min_px=11, small_floor=0.04, window_hours=None,
           timeout_ms=45000, user=None, password=None, species=None, cutout_base=None,
           cutout_local=None, empty_text="listening for birds…", bird_names=False,
-          max_species=0, rarity=None):
+          max_species=0, rarity=None, keep_top=None, rare_max_days=None, turn=None):
     pad_side, pad_top, pad_bottom = int(vw * mat), int(vh * mat * 0.92), int(vh * mat)
     auth = "Basic " + base64.b64encode(f"{user}:{password or ''}".encode()).decode() if user else None
 
@@ -223,8 +249,11 @@ def shoot(url, out, *, title=None, subtitle=None, vw=600, vh=800, dsf=2,
             page.set_default_timeout(timeout_ms)
             misses = []
             seen = {}
-            page.route("**/birdnet-api.php**", _make_api_handler(small_floor, window_hours, auth, species,
-                                                                   max_species, rarity, seen))
+            if turn is None:
+                turn = rotation_turn(dt.datetime.now())
+            page.route("**/birdnet-api.php**", _make_api_handler(
+                small_floor, window_hours, auth, species, max_species, rarity, seen,
+                keep_top=keep_top, rare_max_days=rare_max_days, turn=turn))
             page.route("**/apt.js*", _make_js_handler(
                 cluster_xbias, cluster_ybias, count_exp, cluster_pad,
                 label_min_px, auth, misses))
@@ -385,6 +414,14 @@ def main():
     ap.add_argument("--max-species", type=int, default=0,
                     help="draw at most N birds, one of them the rarest visitor (0 = no cap)")
     ap.add_argument("--rarity", help="JSON {scientific name: days heard} for the rare slot")
+    ap.add_argument("--keep-top", type=int,
+                    help="with --max-species: always draw this many of the most heard; the "
+                         "rest of the window takes turns in the slots left (default: N - 1)")
+    ap.add_argument("--rare-max-days", type=int,
+                    help="with --max-species: the rare slot only for a bird heard on at most this "
+                         "many days of the --rarity lookback, labelled 'rare visitor'")
+    ap.add_argument("--turn", type=int,
+                    help="which turn of the rotation to draw (default: from the time of day)")
     a = ap.parse_args()
     if (a.zip or a.station_id) and not a.bird_weather:
         print("--zip and --station-id only apply with --bird-weather", file=sys.stderr)
@@ -439,7 +476,8 @@ def main():
               cluster_ybias=a.cluster_ybias, count_exp=count_exp, cluster_pad=a.cluster_pad,
               small_floor=a.small_floor,
               window_hours=a.window_hours, timeout_ms=a.timeout, user=a.user, password=a.password,
-              bird_names=a.bird_names, max_species=a.max_species, rarity=rarity)
+              bird_names=a.bird_names, max_species=a.max_species, rarity=rarity,
+              keep_top=a.keep_top, rare_max_days=a.rare_max_days, turn=a.turn)
     except Exception as e:
         print(f"shoot failed: {e}", file=sys.stderr)
         sys.exit(1)

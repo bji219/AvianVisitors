@@ -70,6 +70,96 @@ class SpeciesCapTests(unittest.TestCase):
         self.assertEqual(cap(birds, 3, {"p": 1, "q": 1, "r": 1})[1]["sci"], "r")
 
 
+class RotationAndStrictRareTests(unittest.TestCase):
+    """Mom's yard: the 4 most-heard stay, the rest of the day takes turns, and
+    the rare slot only goes to a bird that really is rare there."""
+
+    def setUp(self):
+        # t0 most heard ... t3, then 12 regulars r00..r11, all heard daily.
+        self.birds = ([sp(f"t{i}", 200 - i) for i in range(4)] +
+                      [sp(f"r{i:02}", 20 - i) for i in range(12)])
+        self.days = {b["sci"]: 30 for b in self.birds}
+
+    def kept(self, birds, days, turn):
+        kept, rare = cap(birds, 8, days, keep_top=4, turn=turn, rare_max_days=3)
+        return {b["sci"] for b in kept}, rare
+
+    def test_the_most_heard_stay_every_turn(self):
+        for turn in range(6):
+            names, _ = self.kept(self.birds, self.days, turn)
+            self.assertEqual(len(names), 8)
+            self.assertTrue({"t0", "t1", "t2", "t3"} <= names, turn)
+
+    def test_the_rest_take_turns(self):
+        seen = set()
+        for turn in range(3):   # one day: the 06:00, 12:00 and 18:00 redraws
+            names, _ = self.kept(self.birds, self.days, turn)
+            seen |= names
+        self.assertEqual(seen, {b["sci"] for b in self.birds})
+        self.assertNotEqual(self.kept(self.birds, self.days, 0)[0],
+                            self.kept(self.birds, self.days, 1)[0])
+
+    def test_no_two_redraws_in_a_day_repeat_when_the_pool_is_short(self):
+        # 8 birds waiting for 4 slots: 06:00 and 12:00 show all 8, and 18:00
+        # must not be a rerun of 06:00. Real turns are day * 4 + quarter.
+        birds = self.birds[:12]
+        days = {b["sci"]: 30 for b in birds}
+        for day in (739975, 739976):
+            sets = [frozenset(self.kept(birds, days, day * 4 + q)[0]) for q in range(3)]
+            self.assertEqual(len(set(sets)), 3, day)
+            self.assertEqual(sets[0] | sets[1], frozenset(days), day)
+
+    def test_each_day_starts_from_a_different_set(self):
+        firsts = {frozenset(self.kept(self.birds, self.days, day * 4)[0])
+                  for day in range(739975, 739980)}
+        self.assertGreater(len(firsts), 1)
+
+    def test_no_rarity_data_means_no_rare_visitor(self):
+        # rarity.py writes {} when birds.db is unreadable: nothing is "rare"
+        # then, rather than everything.
+        for birds in (self.birds, self.birds[:3]):
+            self.assertIsNone(cap(birds, 8, {}, keep_top=4, rare_max_days=3)[1])
+        self.assertIsNone(self.kept(self.birds, {"t0": 30}, 0)[1])
+
+    def test_a_regular_never_takes_the_rare_slot(self):
+        _, rare = self.kept(self.birds, self.days | {"r11": 4}, 0)
+        self.assertIsNone(rare)
+
+    def test_a_truly_rare_bird_takes_the_rare_slot_every_turn(self):
+        days = self.days | {"r11": 2}
+        for turn in range(4):
+            names, rare = self.kept(self.birds, days, turn)
+            self.assertEqual(rare["sci"], "r11")
+            self.assertIn("r11", names)
+            self.assertEqual(len(names), 8)
+
+    def test_a_rare_bird_must_still_pass_the_false_id_guard(self):
+        birds = self.birds + [sp("odd", 1, 0.6)]
+        _, rare = self.kept(birds, self.days | {"odd": 1}, 0)
+        self.assertIsNone(rare)
+
+    def test_a_rare_bird_among_the_most_heard_is_marked_without_a_slot(self):
+        names, rare = self.kept(self.birds, self.days | {"t2": 1}, 0)
+        self.assertEqual(rare["sci"], "t2")
+        self.assertEqual(len(names), 8)
+
+    def test_doubtful_ids_only_fill_slots_nothing_else_can(self):
+        birds = self.birds[:4] + [sp("good", 5), sp("weak1", 1, 0.5), sp("weak2", 1, 0.5),
+                                  sp("weak3", 1, 0.5), sp("weak4", 1, 0.5)]
+        names, _ = self.kept(birds, {b["sci"]: 30 for b in birds}, 0)
+        self.assertEqual(len(names), 8)
+        self.assertIn("good", names)
+        birds.append(sp("good2", 3))
+        for turn in range(4):
+            names, _ = self.kept(birds, {b["sci"]: 30 for b in birds}, turn)
+            self.assertIn("good2", names)
+
+    def test_a_quiet_day_still_marks_a_rare_visitor(self):
+        birds = [sp("a", 9), sp("fox", 2)]
+        kept, rare = cap(birds, 8, {"a": 30, "fox": 1}, keep_top=4, rare_max_days=3)
+        self.assertEqual((kept, rare["sci"]), (birds, "fox"))
+
+
 class ApiHandlerTests(unittest.TestCase):
     """shoot.py applies the cap where it rewrites the site's recent list."""
 
@@ -98,6 +188,45 @@ class ApiHandlerTests(unittest.TestCase):
         names = [b["sci"] for b in json.loads(sent["body"])["species"]]
         self.assertEqual(names, ["s0", "s1", "s2", "s9"])
 
+
+    def run_handler(self, birds, **kw):
+        handler = self.shoot._make_api_handler(0, 12, None, species=birds, **kw)
+        sent = {}
+
+        class Route:
+            class request:
+                url = "http://x/birdnet-api.php?action=recent&hours=12"
+
+            def fulfill(self, **kw):
+                sent.update(kw)
+
+        handler(Route())
+        return json.loads(sent["body"])["species"]
+
+    def test_a_rare_visitor_is_labelled(self):
+        birds = [sp(f"s{i}", 20 - i) for i in range(10)]
+        rarity = {f"s{i}": 30 for i in range(10)} | {"s9": 1}
+        out = self.run_handler(birds, max_species=4, rarity=rarity,
+                               keep_top=2, rare_max_days=3, turn=0)
+        labels = {b["sci"]: b.get("label") for b in out}
+        self.assertEqual(labels["s9"], "S9\nrare visitor")
+        self.assertEqual([k for k, v in labels.items() if v], ["s9"])
+
+    def test_the_old_relative_rare_slot_is_not_labelled(self):
+        birds = [sp(f"s{i}", 20 - i) for i in range(10)]
+        rarity = {f"s{i}": 30 for i in range(10)} | {"s9": 10}
+        out = self.run_handler(birds, max_species=4, rarity=rarity)
+        self.assertFalse(any("label" in b for b in out))
+
+    def test_each_redraw_of_the_day_is_its_own_turn(self):
+        import datetime as dt
+        turn = self.shoot.rotation_turn
+        day = [turn(dt.datetime(2026, 12, 25, h, 45)) for h in (5, 11, 17)]
+        self.assertEqual(len(set(day)), 3)
+        self.assertEqual(turn(dt.datetime(2026, 12, 25, 11, 45)),
+                         turn(dt.datetime(2026, 12, 25, 6, 5)))
+        self.assertNotEqual(turn(dt.datetime(2026, 12, 25, 5, 45)),
+                            turn(dt.datetime(2026, 12, 26, 5, 45)))
 
 if __name__ == "__main__":
     unittest.main()
